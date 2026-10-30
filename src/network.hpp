@@ -4,132 +4,25 @@
 #include <boost/asio.hpp>
 #include <shared_mutex>
 
+#include "protocol_utils.hpp"
 #include "utils.hpp"
 
 namespace network {
 
 using namespace boost;
 
-constexpr std::size_t max_buffer_address_size = asio::ip::address_v6::bytes_type{}.size();
-
-using buffer_address_type = noheap::buffer_type<noheap::ubyte, max_buffer_address_size>;
-using buffer_string_address_type = noheap::buffer_chars_type<39>;
-using port_type                  = std::uint16_t;
-using address_type               = asio::ip::address;
-
-enum class ipv {
-    v4 = 0,
-    v6,
-    v4v6, // Dual mode for only starting udp_stream
-};
-
-namespace utils {
-    inline buffer_address_type        get_address_bytes(address_type addr);
-    inline address_type               get_address_object(buffer_address_type addr, ipv v);
-    inline buffer_string_address_type bytes_address_to_string(buffer_address_type address,
-                                                              ipv                 v);
-    inline buffer_address_type string_address_to_bytes(std::string_view address, ipv v);
-} // namespace utils
-
-template<typename T>
-struct packet_native_type;
-template<typename T>
-concept Packet_native_t =
-    std::same_as<std::decay_t<T>,
-                 packet_native_type<typename std::decay_t<T>::extention_data_type>>;
-
-template<Packet_native_t TPacket>
-struct action;
-template<typename T>
-concept Derived_from_action =
-    std::derived_from<std::decay_t<T>, action<typename std::decay_t<T>::packet_type>>;
-
-struct native_endpoint {
-    bool operator==(const native_endpoint &other) const noexcept {
-        return v == other.v && address == other.address && port == other.port;
-    }
-
-public:
-    ipv                 v;
-    buffer_address_type address;
-    port_type           port;
-};
-
-template<typename T>
-struct packet_native_type {
-public:
-    using extention_data_type = T;
-    using represent_type      = noheap::rbyte;
-
-public:
-    packet_native_type() = default;
-
-public:
-    packet_native_type(const packet_native_type &packet) noexcept { *this = packet; }
-    packet_native_type(packet_native_type &&packet) noexcept {
-        *this = std::move(packet);
-    }
-    packet_native_type &operator=(const packet_native_type &packet) noexcept {
-        this->_extention_data = packet._extention_data;
-        this->endpoint        = packet.endpoint;
-        return *this;
-    }
-    packet_native_type &operator=(packet_native_type &&packet) noexcept {
-        this->_extention_data = std::move(packet._extention_data);
-        this->endpoint        = std::move(packet.endpoint);
-        return *this;
-    }
-
-public:
-    template<typename _T>
-    decltype(auto) operator->(this _T &&_this) noexcept {
-        return &_this._extention_data;
-    }
-
-    void set_endpoint(const native_endpoint &_endpoint) noexcept { endpoint = _endpoint; }
-    const native_endpoint &get_endpoint() const noexcept { return endpoint; }
-
-public:
-    static constexpr std::size_t size() noexcept { return sizeof(extention_data_type); }
-
-public:
-    template<typename TSelf>
-    decltype(auto) data(this TSelf &&self) noexcept {
-        if constexpr (std::is_const_v<std::remove_reference_t<TSelf>>)
-            return reinterpret_cast<const represent_type *>(&self._extention_data);
-        else
-            return reinterpret_cast<represent_type *>(&self._extention_data);
-    }
-
-private:
-    extention_data_type _extention_data;
-    native_endpoint     endpoint;
-};
-
-template<Packet_native_t TPacket>
-struct action {
-public:
-    using packet_type = TPacket;
-
-public:
-    void init_packet(packet_type &pckt);
-    void handle_packet(packet_type &&pckt);
-    void set_error(const noheap::runtime_error &_excp);
-    bool is_valid() const;
-};
-
 class network_error : public noheap::runtime_error {
 protected:
     using runtime_error::runtime_error;
 };
 
-template<Derived_from_action Action>
+template<protocol_utils::Derived_from_action Action>
 class udp_stream;
 
 template<typename T>
 concept Udp_stream = std::same_as<T, udp_stream<typename T::action_type>>;
 
-template<Derived_from_action Action>
+template<protocol_utils::Derived_from_action Action>
 class udp_stream {
 public:
     using basic_socket_type = asio::ip::udp;
@@ -139,8 +32,7 @@ public:
     using packet_type       = action_type::packet_type;
 
 public:
-    udp_stream(const log_handler &handler, Action &_act, asio::io_context &io,
-               asio::ip::port_type _port);
+    udp_stream(Action &_act, asio::io_context &io, asio::ip::port_type _port);
     udp_stream(udp_stream &&)      = delete;
     udp_stream(const udp_stream &) = delete;
 
@@ -150,17 +42,14 @@ public:
     inline decltype(auto) get_executor();
     inline decltype(auto) get_port() const;
     inline decltype(auto) is_running() const;
-    void                  open(ipv v);
+    void                  open(protocol_utils::address::ipv v);
     inline void           close();
 
 private:
     void register_async_send();
-    void register_async_receive(ipv v);
+    void register_async_receive(protocol_utils::address::ipv v);
 
     void handle_error(const system::error_code &ec);
-
-private:
-    log_handler::proxy log;
 
 private:
     mutable std::shared_mutex m;
@@ -168,98 +57,112 @@ private:
     socket_type               socket_v4;
     socket_type               socket_v6;
 
-    port_type port;
-    bool      running;
-    ipv       v;
+    protocol_utils::address::ipv       v;
+    protocol_utils::address::port_type port;
+    bool                               running;
 
     packet_type   receive_packet_v4, receive_packet_v6;
     endpoint_type receive_endpoint_v4, receive_endpoint_v6;
 };
 
-template<Derived_from_action Action>
-udp_stream<Action>::udp_stream(const log_handler &handler, Action &_act,
-                               asio::io_context &io, port_type _port)
-    : log(handler.create_proxy({"NETWORK"})), act(_act), socket_v4(io), socket_v6(io),
-      port(_port), running(false) {
+} // namespace network
+
+template<protocol_utils::Derived_from_action Action>
+network::udp_stream<Action>::udp_stream(Action &_act, asio::io_context &io,
+                                        protocol_utils::address::port_type _port)
+    : act(_act), socket_v4(io), socket_v6(io), port(_port), running(false) {
 }
-template<Derived_from_action Action>
-udp_stream<Action>::~udp_stream() {
+template<protocol_utils::Derived_from_action Action>
+network::udp_stream<Action>::~udp_stream() {
     if (running)
         close();
 }
 
-template<Derived_from_action Action>
-decltype(auto) udp_stream<Action>::get_executor() {
+template<protocol_utils::Derived_from_action Action>
+decltype(auto) network::udp_stream<Action>::get_executor() {
     std::shared_lock<decltype(m)> m_lock(m);
     return socket_v4.get_executor();
 }
-template<Derived_from_action Action>
-decltype(auto) udp_stream<Action>::get_port() const {
+template<protocol_utils::Derived_from_action Action>
+decltype(auto) network::udp_stream<Action>::get_port() const {
     std::shared_lock<decltype(m)> m_lock(m);
     return port;
 }
-template<Derived_from_action Action>
-decltype(auto) udp_stream<Action>::is_running() const {
+template<protocol_utils::Derived_from_action Action>
+decltype(auto) network::udp_stream<Action>::is_running() const {
     std::shared_lock<decltype(m)> m_lock(m);
     return running;
 }
-template<Derived_from_action Action>
-void udp_stream<Action>::open(ipv _v) {
+template<protocol_utils::Derived_from_action Action>
+void network::udp_stream<Action>::open(protocol_utils::address::ipv _v) {
     {
-        const auto init_socket = [this](socket_type &socket, ipv v, port_type port) {
+        const auto init_socket = [this](socket_type                       &socket,
+                                        protocol_utils::address::ipv       v,
+                                        protocol_utils::address::port_type port) {
             system::error_code ec;
 
-            socket.open(v == ipv::v4 ? asio::ip::udp::v4() : asio::ip::udp::v6(), ec);
+            socket.open(v == protocol_utils::address::ipv::v4 ? asio::ip::udp::v4()
+                                                              : asio::ip::udp::v6(),
+                        ec);
             handle_error(ec);
 
             socket.set_option(typename socket_type::reuse_address(true));
             socket.set_option(typename socket_type::broadcast(false));
 
-            socket.bind({v == ipv::v4 ? asio::ip::udp::v4() : asio::ip::udp::v6(), port},
+            socket.bind({v == protocol_utils::address::ipv::v4 ? asio::ip::udp::v4()
+                                                               : asio::ip::udp::v6(),
+                         port},
                         ec);
             handle_error(ec);
         };
 
         std::unique_lock<decltype(m)> m_lock(m);
         if (running)
-            log.throw_and_log<network_error>({}, "Failed to open udp stream.");
+            throw network_error("UDP stream is already opened..");
 
         v       = _v;
         running = true;
 
-        if (v == ipv::v4 || v == ipv::v4v6)
-            init_socket(socket_v4, ipv::v4, port);
-        if (v == ipv::v6 || v == ipv::v4v6)
-            init_socket(socket_v6, ipv::v6, port);
+        if (v == protocol_utils::address::ipv::v4
+            || v == protocol_utils::address::ipv::v4v6)
+            init_socket(socket_v4, protocol_utils::address::ipv::v4, port);
+        if (v == protocol_utils::address::ipv::v6
+            || v == protocol_utils::address::ipv::v4v6)
+            init_socket(socket_v6, protocol_utils::address::ipv::v6, port);
     }
 
     register_async_send();
-    if (v == ipv::v4 || v == ipv::v4v6)
-        register_async_receive(ipv::v4);
-    if (v == ipv::v6 || v == ipv::v4v6)
-        register_async_receive(ipv::v6);
+    if (v == protocol_utils::address::ipv::v4 || v == protocol_utils::address::ipv::v4v6)
+        register_async_receive(protocol_utils::address::ipv::v4);
+    if (v == protocol_utils::address::ipv::v6 || v == protocol_utils::address::ipv::v4v6)
+        register_async_receive(protocol_utils::address::ipv::v6);
 }
-template<Derived_from_action Action>
-void udp_stream<Action>::close() {
+template<protocol_utils::Derived_from_action Action>
+void network::udp_stream<Action>::close() {
     std::unique_lock<decltype(m)> m_lock(m);
     if (!running)
-        log.throw_and_log<network_error>({}, "Failed to close udp stream.");
+        throw network_error("Failed to close udp stream.");
 
-    if (v == ipv::v4 || v == ipv::v4v6) {
+    if (v == protocol_utils::address::ipv::v4
+        || v == protocol_utils::address::ipv::v4v6) {
         socket_v4.cancel();
         socket_v4.close();
     }
-    if (v == ipv::v6 || v == ipv::v4v6) {
+    if (v == protocol_utils::address::ipv::v6
+        || v == protocol_utils::address::ipv::v4v6) {
         socket_v6.cancel();
         socket_v6.close();
     }
     running = false;
+    act.set_error({"Does not exist executor."});
 }
 
-template<Derived_from_action Action>
-void udp_stream<Action>::register_async_send() {
-    if (!is_running() || !act.is_valid())
+template<protocol_utils::Derived_from_action Action>
+void network::udp_stream<Action>::register_async_send() {
+    if (!is_running())
         return;
+    else if (!act.is_valid())
+        close();
 
     asio::post(socket_v4.get_executor(), [this] {
         try {
@@ -268,16 +171,16 @@ void udp_stream<Action>::register_async_send() {
             this->act.init_packet(pckt);
 
             // Sends the packet
-            if (pckt.get_endpoint().address != buffer_address_type{}) {
+            if (pckt.get_endpoint().address != protocol_utils::address::buffer_type{}) {
                 system::error_code ec;
                 auto               native_remote_endpoint = pckt.get_endpoint();
                 asio::const_buffer buffer{pckt.data(), pckt.size()};
                 endpoint_type      remote_endpoint{
-                    utils::get_address_object(native_remote_endpoint.address,
-                                                   native_remote_endpoint.v),
+                    protocol_utils::address::get_address_object(
+                        native_remote_endpoint.address, native_remote_endpoint.v),
                     native_remote_endpoint.port};
 
-                if (native_remote_endpoint.v == ipv::v4)
+                if (native_remote_endpoint.v == protocol_utils::address::ipv::v4)
                     this->socket_v4.send_to(buffer, remote_endpoint, 0, ec);
                 else
                     this->socket_v6.send_to(buffer, remote_endpoint, 0, ec);
@@ -292,10 +195,12 @@ void udp_stream<Action>::register_async_send() {
         }
     });
 }
-template<Derived_from_action Action>
-void udp_stream<Action>::register_async_receive(ipv v) {
-    if (!is_running() || !act.is_valid())
+template<protocol_utils::Derived_from_action Action>
+void network::udp_stream<Action>::register_async_receive(protocol_utils::address::ipv v) {
+    if (!is_running())
         return;
+    else if (!act.is_valid())
+        close();
 
     const auto handler = [this, v](system::error_code ec, std::size_t) {
         if (!this->act.is_valid())
@@ -304,14 +209,18 @@ void udp_stream<Action>::register_async_receive(ipv v) {
         try {
             handle_error(ec);
 
-            decltype(auto) pckt =
-                v == ipv::v4 ? this->receive_packet_v4 : this->receive_packet_v6;
-            decltype(auto) receive_endpoint =
-                v == ipv::v4 ? this->receive_endpoint_v4 : this->receive_endpoint_v6;
+            decltype(auto) pckt             = v == protocol_utils::address::ipv::v4
+                                                  ? (this->receive_packet_v4)
+                                                  : (this->receive_packet_v6);
+            decltype(auto) receive_endpoint = v == protocol_utils::address::ipv::v4
+                                                  ? (this->receive_endpoint_v4)
+                                                  : (this->receive_endpoint_v6);
 
             // Handles the packet TWrapper_packet protocol
-            pckt.set_endpoint({v, utils::get_address_bytes(receive_endpoint.address()),
-                               receive_endpoint.port()});
+            pckt.set_endpoint(
+                {v,
+                 protocol_utils::address::get_address_bytes(receive_endpoint.address()),
+                 receive_endpoint.port()});
             this->act.handle_packet(std::move(pckt));
             this->register_async_receive(v);
         } catch (const noheap::runtime_error &excp) {
@@ -321,110 +230,21 @@ void udp_stream<Action>::register_async_receive(ipv v) {
     };
 
     // Waits for a new packet
-    decltype(auto) socket = v == ipv::v4 ? this->socket_v4 : this->socket_v6;
-    decltype(auto) receive_packet =
-        v == ipv::v4 ? this->receive_packet_v4 : this->receive_packet_v6;
+    decltype(auto) socket =
+        v == protocol_utils::address::ipv::v4 ? this->socket_v4 : this->socket_v6;
+    decltype(auto) receive_packet = v == protocol_utils::address::ipv::v4
+                                        ? this->receive_packet_v4
+                                        : this->receive_packet_v6;
     socket.async_receive_from(
         asio::mutable_buffer{receive_packet.data(), receive_packet.size()},
         receive_endpoint_v4, 0, handler);
 }
 
-template<Derived_from_action Action>
-void udp_stream<Action>::handle_error(const system::error_code &ec) {
+template<protocol_utils::Derived_from_action Action>
+void network::udp_stream<Action>::handle_error(const system::error_code &ec) {
     if (!ec.value())
         return;
 
-    log.throw_and_log<network_error>({}, "{}", ec.message());
+    throw network_error("{}", ec.message());
 }
-
-buffer_address_type utils::get_address_bytes(address_type addr) {
-    if (addr.is_v4())
-        return noheap::to_new_buffer<buffer_address_type>(addr.to_v4().to_bytes());
-    else
-        return noheap::to_new_buffer<buffer_address_type>(addr.to_v6().to_bytes());
-}
-address_type utils::get_address_object(buffer_address_type addr, ipv v) {
-    if (v == ipv::v4)
-        return asio::ip::address(asio::ip::address_v4(
-            noheap::to_new_buffer<decltype(asio::ip::address{}.to_v4().to_bytes())>(
-                addr)));
-    else
-        return asio::ip::address(asio::ip::address_v6(
-            noheap::to_new_buffer<decltype(asio::ip::address{}.to_v6().to_bytes())>(
-                addr)));
-}
-buffer_string_address_type utils::bytes_address_to_string(buffer_address_type address,
-                                                          ipv                 v) {
-    decltype(bytes_address_to_string(address, v)) buffer_tmp{};
-    if (v == ipv::v4)
-        std::format_to_n(buffer_tmp.begin(), buffer_tmp.size(), "{:d}.{:d}.{:d}.{:d}",
-                         address[0], address[1], address[2], address[3]);
-    else {
-        auto it = buffer_tmp.begin();
-        for (std::size_t i = 0; i < address.size(); i += 2) {
-            it = std::format_to_n(it, buffer_tmp.size(), "{:x}",
-                                  *reinterpret_cast<std::uint16_t *>(address.begin() + i))
-                     .out;
-            if (i != address.size() - 1)
-                it = std::format_to_n(it, buffer_tmp.size(), ":").out;
-        }
-    }
-    return buffer_tmp;
-}
-
-buffer_address_type utils::string_address_to_bytes(std::string_view address, ipv v) {
-    try {
-        decltype(string_address_to_bytes(address, v)) buffer_tmp{};
-
-        if (v == ipv::v4) {
-            std::size_t i = 0, pos = 0, pos_curr;
-            while ((pos_curr = address.find_first_of(".", pos)) != address.npos
-                   || pos < address.size()) {
-                if (pos_curr == address.npos && pos < address.size()) {
-                    if (i != 3)
-                        throw noheap::runtime_error();
-                    pos_curr = address.size() - 1;
-                }
-
-                auto ip_block_string = address.substr(pos, pos_curr);
-                buffer_tmp[i++]      = std::stoll(ip_block_string.data(), nullptr);
-                pos                  = pos_curr + 1;
-            }
-
-            if (i != 4)
-                throw noheap::runtime_error();
-        } else {
-            std::size_t i = 0, pos = 0, pos_curr;
-            while ((pos_curr = address.find_first_of(":", pos)) != address.npos
-                   || pos < address.size()) {
-                if (pos_curr == address.npos && pos < address.size()) {
-                    if (i != 7)
-                        throw noheap::runtime_error();
-                    pos_curr = address.size() - 1;
-                }
-
-                auto ip_block_string = address.substr(pos, pos_curr);
-
-                noheap::buffer_chars_type<4> ip_block_buffer_tmp{};
-                std::copy(ip_block_string.begin(), ip_block_string.end(),
-                          ip_block_buffer_tmp.begin());
-                *reinterpret_cast<std::uint16_t *>(&buffer_tmp[i]) =
-                    noheap::represent_bytes<std::uint16_t>(
-                        noheap::hex_decode(ip_block_buffer_tmp));
-
-                pos = pos_curr;
-                i += 2;
-            }
-            if (i != 8)
-                throw noheap::runtime_error();
-        }
-
-        return buffer_tmp;
-    } catch (...) {
-        throw noheap::logic_error{};
-    }
-}
-
-} // namespace network
-
 #endif

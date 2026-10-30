@@ -1,8 +1,8 @@
 #ifndef ESSU_BASE_HPP
 #define ESSU_BASE_HPP
 
-#include "network.hpp"
 #include "noise_handshake_context.hpp"
+#include "protocol_utils.hpp"
 #include "utils.hpp"
 
 // Protocol description:
@@ -48,9 +48,9 @@ static constexpr noise::noise_context_config<
 using noise_handshake_context = noise_handshake_context<noise_config>;
 
 constexpr std::size_t timeout_ms                 = 7500;
-constexpr std::size_t packet_size                = 1376;
+constexpr std::size_t packet_size                = 1032;
 constexpr std::size_t header_data_size           = 17;
-constexpr std::size_t batch_units_number         = 4;
+constexpr std::size_t batch_units_number         = 3;
 constexpr std::size_t control_unit_number        = 3;
 constexpr std::size_t unit_per_rekey_number      = 6;
 constexpr std::size_t batch_window_number        = 256;
@@ -93,20 +93,22 @@ private:
 
 public:
     template<noheap::Buffer_bytes T>
-        requires(noheap::buffer_size<T> <= buffer_data_size)
+        requires(noheap::buffer_size<T> <= payload_data_size)
     void encapsulate_buffer_data(T &&_buffer) {
         std::memcpy(buffer.data(), &_buffer, _buffer.size());
     }
     template<noheap::Buffer_bytes T>
-        requires(noheap::buffer_size<T> <= buffer_data_size)
-    T decapsulate_buffer_data() {
+        requires(noheap::buffer_size<T> <= payload_data_size)
+    T decapsulate_buffer_data() const {
         T _buffer;
         std::memcpy(&_buffer, buffer.data(), _buffer.size());
         return _buffer;
     }
 
+public:
     void           set_type(unit_type_enum type) noexcept { header.type = type; }
     unit_type_enum get_type() const noexcept { return header.type; }
+    decltype(auto) get_buffer_data() const noexcept { return (buffer); }
     bool is_dummy() const noexcept { return header.type == unit_type_enum::dummy; }
     bool is_control_session() const noexcept {
         return header.type == unit_type::unit_type_enum::session_request
@@ -124,10 +126,6 @@ private:
 struct [[gnu::packed]] extention_payload_data_type {
 public:
     template<typename Self>
-    decltype(auto) get_last_unit(this Self &&_this) noexcept {
-        return _this.units[batch_units_number - 1];
-    }
-    template<typename Self>
     decltype(auto) get_control_unit(this Self &&_this) noexcept {
         return _this.units[control_unit_number - 1];
     }
@@ -137,18 +135,17 @@ public:
     bool is_dummy() const noexcept {
         return (units[0].header.type == units[1].header.type
                 && units[1].header.type == units[2].header.type
-                && units[2].header.type == units[3].header.type
-                && units[3].header.type == unit_type::unit_type_enum::dummy);
+                && units[2].header.type == units[3].header.type);
     }
     bool is_handshake() const noexcept {
         return is_control_session_packet_type() && units[0].is_dummy()
-               && units[1].is_dummy() && units[3].is_dummy();
+               && units[1].is_dummy();
     }
     bool is_posthandshake() const noexcept {
         return (get_control_unit().is_dummy()
-                || get_control_unit().header.type == unit_type::unit_type_enum::session_retry)
-               && !units[0].is_control_session() && !units[1].is_control_session()
-               && units[3].is_dummy();
+                || get_control_unit().header.type
+                       == unit_type::unit_type_enum::session_retry)
+               && !units[0].is_control_session() && !units[1].is_control_session();
     }
 
 public:
@@ -156,11 +153,22 @@ public:
 };
 static_assert(sizeof(extention_payload_data_type) == packet_size, "Invalid packet size.");
 
+struct [[gnu::packed]] endpoint_info_type {
+    protocol_utils::native_endpoint                              endpoint;
+    noise::noise_role                                            local_role;
+    noise_handshake_context::noise_context_type::buffer_key_type public_key;
+};
+struct config_type {
+    noise::buffer_prologue_extention_type                     ext;
+    noise_handshake_context::noise_context_type::keypair_type keypair;
+    noise::buffer_pre_shared_key_type                         pre_shared_key;
+};
+
 struct session_info_type;
 struct session_info_type_extended;
 class protocol;
 class session_handler;
-using packet_type = network::packet_native_type<extention_payload_data_type>;
+using packet_type = protocol_utils::packet_native_type<extention_payload_data_type>;
 
 template<typename T>
 concept Packet_type = std::same_as<std::decay_t<T>, packet_type>;

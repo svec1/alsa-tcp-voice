@@ -3,6 +3,14 @@
 #include "mldsa_native.hpp"
 #include "xxcore_service.hpp"
 
+extern "C" int randombytes(uint8_t *out, size_t outlen) {
+    static typename eddp::noise_handshake_context::noise_context_type::random_state
+        random_state;
+    random_state.padding_buffer.set({reinterpret_cast<noheap::rbyte *>(out), outlen}, 0);
+    random_state.pad();
+    return 0;
+}
+
 using namespace boost;
 using dba = stream_audio::default_base_audio;
 using re  = noheap::runtime_error;
@@ -103,7 +111,8 @@ void write_config(const json_config::buffer_config_type &buffer) {
 }
 
 void print_cfg(const xxcore_config &cfg) {
-    using nc_type = essu::noise_context_type;
+    using essu_nc_type = essu::noise_handshake_context::noise_context_type;
+    using eddp_nc_type = eddp::noise_handshake_context::noise_context_type;
 
     log_handler::proxy log{handler.create_proxy({"CONFIG"})};
 
@@ -114,36 +123,36 @@ void print_cfg(const xxcore_config &cfg) {
     log.info("Channels: {}", dba::cfg.channels);
     log.info("Rate: {} hz", dba::cfg.sample_rate);
     log.info("Sample size: {} bits", dba::cfg.bits_per_sample);
-    log.info("Packet size: {}", essu::packet_size);
-    log.info("Unit size: {}", essu::unit_size);
-    log.info("Payload data size: {}", essu::payload_data_size);
-    log.info("Max session number: {}", essu::max_session_number);
-    log.info("Noise pattern: {}", std::string_view(nc_type::get_name_id()));
+    log.info("ESSU Packet size: {}", essu::packet_size);
+    log.info("ESSU Unit size: {}", essu::unit_size);
+    log.info("ESSU Payload data size: {}", essu::payload_data_size);
+    log.info("ESSU Max session number: {}", essu::max_session_number);
+    log.info("ESSU Noise pattern: {}", std::string_view(essu_nc_type::get_name_id()));
+    log.info("EDDP Packet size: {}", eddp::packet_size);
+    log.info("EDDP Payload data size: {}", eddp::payload_data_size);
+    log.info("EDDP Noise pattern: {}", std::string_view(eddp_nc_type::get_name_id()));
     log.info("MLDSA type: {}",
              mldsa_native::mldsa_native_wrapper<noheap::buffer_bytes_type<1>{}>::type);
 }
 
 int main(int argc, char *argv[]) {
+    xxcore_config                   cfg = {.device = dba::default_device_playback};
     json_config                     config(handler);
     json_config::buffer_config_type buffer_config{};
     try {
-        xxcore_config cfg = {.device = dba::default_device_playback};
         parse_options(cfg, argc, argv);
-        print_cfg(cfg);
+        read_config(buffer_config);
+        config.set_buffer_config(buffer_config);
 
         dba::device_playback = cfg.device;
         dba::device_capture  = cfg.device;
-        read_config(buffer_config);
-        config.set_buffer_config(buffer_config, cfg.new_keypair);
 
-        {
-            scope_guard    sc([&] {
-                config.get_buffer_config(buffer_config);
-                write_config(buffer_config);
-            });
-            xxcore_service service(handler, config.get_config());
-            service.run();
-        }
+        print_cfg(cfg);
+
+        xxcore_service(handler, config.get_config()).run();
+
+        config.get_buffer_config(buffer_config);
+        write_config(buffer_config);
 
     } catch (const noheap::runtime_error &excp) {
         handler.exit("{}", excp.what());

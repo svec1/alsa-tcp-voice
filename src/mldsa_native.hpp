@@ -2,10 +2,8 @@
 #define MLDSA_NATIVE_HPP
 
 #include <mldsa_native.h>
-#include <mldsa_native_config.h>
 
 #include "utils.hpp"
-
 namespace mldsa_native {
 
 template<std::size_t size>
@@ -18,8 +16,8 @@ public:
     static constexpr auto        context = _context;
     static constexpr std::size_t type    = MLD_CONFIG_PARAMETER_SET;
 
-    using buffer_private_key      = buffer_type<CRYPTO_SECRETKEYBYTES>;
-    using buffer_public_key       = buffer_type<CRYPTO_PUBLICKEYBYTES>;
+    using buffer_private_key    = buffer_type<CRYPTO_SECRETKEYBYTES>;
+    using buffer_public_key     = buffer_type<CRYPTO_PUBLICKEYBYTES>;
     using buffer_signature_type = buffer_type<CRYPTO_BYTES>;
 
     struct keypair_type {
@@ -31,19 +29,22 @@ public:
     mldsa_native_wrapper() = delete;
 
     static inline void generate_keypair(keypair_type &keypair);
-    static inline void sign_data(const buffer_private_key        &private_key,
-                                 const std::span<noheap::ubyte> buffer_data,
+    static inline void sign_data(const buffer_private_key      &private_key,
+                                 std::span<const noheap::rbyte> buffer_data,
                                  buffer_signature_type         &buffer_signature);
-    static inline void sign_data(const buffer_private_key        &private_key,
-                                 const std::span<noheap::ubyte> buffer_data,
-                                 std::span<noheap::ubyte>       output_data);
-    static inline bool sign_validate(const buffer_public_key         &public_key,
-                                     const std::span<noheap::ubyte> buffer_data,
+    static inline void sign_data(const buffer_private_key      &private_key,
+                                 std::span<const noheap::rbyte> buffer_data,
+                                 std::span<noheap::rbyte>       output_data);
+    static inline bool sign_validate(const buffer_public_key       &public_key,
+                                     std::span<const noheap::rbyte> buffer_data,
                                      const buffer_signature_type   &buffer_signature);
-    static inline bool sign_open(const buffer_public_key         &public_key,
-                                 const std::span<noheap::ubyte> buffer_data,
-                                 std::span<noheap::ubyte>       output_data);
+    static inline bool sign_open(const buffer_public_key       &public_key,
+                                 std::span<const noheap::rbyte> buffer_data,
+                                 std::span<noheap::rbyte>       output_data);
 };
+
+template<typename T>
+concept Mldsa_native_wrapper = std::same_as<T, mldsa_native_wrapper<T::context>>;
 
 } // namespace mldsa_native
 
@@ -51,13 +52,14 @@ template<auto _context>
     requires noheap::Buffer_bytes_or_chars<decltype(_context)>
 void mldsa_native::mldsa_native_wrapper<_context>::generate_keypair(
     keypair_type &keypair) {
-    if (crypto_sign_keypair(keypair.priv.data(), keypair.pub.data()))
+    if (crypto_sign_keypair(reinterpret_cast<noheap::ubyte *>(keypair.pub.data()),
+                            reinterpret_cast<noheap::ubyte *>(keypair.priv.data())))
         throw noheap::runtime_error("Failed to generate keypair.");
 }
 template<auto _context>
     requires noheap::Buffer_bytes_or_chars<decltype(_context)>
 void mldsa_native::mldsa_native_wrapper<_context>::sign_data(
-    const buffer_private_key &private_key, const std::span<noheap::ubyte> buffer_data,
+    const buffer_private_key &private_key, std::span<const noheap::rbyte> buffer_data,
     buffer_signature_type &buffer_signature) {
     std::size_t signature_size = 0;
     if (crypto_sign_signature(
@@ -70,8 +72,8 @@ void mldsa_native::mldsa_native_wrapper<_context>::sign_data(
 template<auto _context>
     requires noheap::Buffer_bytes_or_chars<decltype(_context)>
 void mldsa_native::mldsa_native_wrapper<_context>::sign_data(
-    const buffer_private_key &private_key, const std::span<noheap::ubyte> buffer_data,
-    std::span<noheap::ubyte> output_data) {
+    const buffer_private_key &private_key, std::span<const noheap::rbyte> buffer_data,
+    std::span<noheap::rbyte> output_data) {
     std::size_t output_data_size = 0;
 
     if (output_data.size()
@@ -88,8 +90,8 @@ void mldsa_native::mldsa_native_wrapper<_context>::sign_data(
 template<auto _context>
     requires noheap::Buffer_bytes_or_chars<decltype(_context)>
 bool mldsa_native::mldsa_native_wrapper<_context>::sign_open(
-    const buffer_public_key &public_key, const std::span<noheap::ubyte> buffer_data,
-    std::span<noheap::ubyte> output_data) {
+    const buffer_public_key &public_key, std::span<const noheap::rbyte> buffer_data,
+    std::span<noheap::rbyte> output_data) {
     std::size_t output_data_size = 0;
 
     if (buffer_data.size() < noheap::buffer_size<buffer_signature_type>
@@ -106,7 +108,7 @@ bool mldsa_native::mldsa_native_wrapper<_context>::sign_open(
 template<auto _context>
     requires noheap::Buffer_bytes_or_chars<decltype(_context)>
 bool mldsa_native::mldsa_native_wrapper<_context>::sign_validate(
-    const buffer_public_key &public_key, const std::span<noheap::ubyte> buffer_data,
+    const buffer_public_key &public_key, std::span<const noheap::rbyte> buffer_data,
     const buffer_signature_type &buffer_signature) {
     if (crypto_sign_verify(
             reinterpret_cast<const noheap::ubyte *>(buffer_signature.data()),
@@ -116,5 +118,4 @@ bool mldsa_native::mldsa_native_wrapper<_context>::sign_validate(
             context.size(), reinterpret_cast<const noheap::ubyte *>(public_key.data())))
         throw noheap::runtime_error("Failed to verify signing of data.");
 }
-
 #endif

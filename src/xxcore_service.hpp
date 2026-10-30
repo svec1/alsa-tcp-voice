@@ -4,50 +4,59 @@
 #include <boost/json.hpp>
 #include <boost/json/src.hpp>
 
-#include "essu_session.hpp"
+#include "eddp_session.hpp"
+#include "network.hpp"
 #include "stream_audio.hpp"
 
 using namespace boost;
 
 struct config_type {
-    network::port_type                 listen_port;
-    bool                               on_ipv6;
-    essu::session_handler::config_type local_config;
-    noheap::monotonic_array<std::pair<noheap::buffer_chars_type<16>,
-                                      essu::session_handler::endpoint_config_type>,
-                            essu::max_session_number>
-        endpoint_config_s;
+    protocol_utils::address::port_type                                      listen_port;
+    bool                                                                    on_ipv6;
+    essu::config_type                                                       essu_config;
+    eddp::config_type                                                       eddp_config;
+    noheap::monotonic_array<eddp::node_info_type, essu::max_session_number> node_info_s;
 };
 
 struct json_config {
 private:
-    static constexpr std::string_view listen_port_string = "listen_port";
     static constexpr std::string_view on_ipv6_string     = "on_ipv6";
-    static constexpr std::string_view ipv6_string        = "ipv6";
-    static constexpr std::string_view address_string     = "address";
-    static constexpr std::string_view port_string        = "port";
-    static constexpr std::string_view role_string        = "role";
-    static constexpr std::string_view privk_string       = "privk";
-    static constexpr std::string_view pubk_string        = "pubk";
-    static constexpr std::string_view psk_string         = "psk";
+    static constexpr std::string_view listen_port_string = "listen_port";
+    static constexpr std::string_view essu_config_string = "essu_config";
+    static constexpr std::string_view eddp_config_string = "eddp_config";
+    static constexpr std::string_view incoming_essu_endpoint_string =
+        "incoming_essu_endpoint";
+    static constexpr std::string_view eddp_nodes_string        = "eddp_nodes";
+    static constexpr std::string_view identity_hash_string     = "identity_hash";
+    static constexpr std::string_view address_string           = "address";
+    static constexpr std::string_view port_string              = "port";
+    static constexpr std::string_view role_string              = "role";
+    static constexpr std::string_view private_key_string       = "private_key";
+    static constexpr std::string_view public_key_string        = "public_key";
+    static constexpr std::string_view public_key_sign_string   = "public_key_sign";
+    static constexpr std::string_view mldsa_private_key_string = "mldsa_private_key";
+    static constexpr std::string_view mldsa_public_key_string  = "mldsa_public_key";
+    static constexpr std::string_view pre_shared_key_string    = "pre_shared_key";
 
 public:
-    static constexpr std::size_t max_size_config = BOOST_JSON_STACK_BUFFER_SIZE;
+    static constexpr std::size_t max_size_config = BOOST_JSON_STACK_BUFFER_SIZE * 512;
     using buffer_config_type = noheap::buffer_type<char, max_size_config>;
 
 public:
     inline json_config(const log_handler &handler);
 
 public:
-    inline void set_buffer_config(const buffer_config_type &buffer, bool new_keypair);
+    inline void set_buffer_config(const buffer_config_type &buffer);
     inline void get_buffer_config(buffer_config_type &buffer);
 
     inline config_type &get_config();
 
 private:
     template<typename T>
-    inline T get_object_field(const json::object    &value,
-                              const std::string_view field_string);
+    inline T            get_object_field(const json::object    &value,
+                                         const std::string_view field_string);
+    inline json::object get_json_object(const json::object    &object,
+                                        const std::string_view field_string);
 
 private:
     log_handler::proxy log;
@@ -74,77 +83,68 @@ private:
 
 xxcore_service::xxcore_service(const log_handler &handler, config_type &_config)
     : log(handler.create_proxy({"XXCORE"})), config(_config) {
+    config.essu_config.ext = essu::noise_handshake_context::get_hash_state().get_hash(
+        noheap::to_bytes<noheap::rbyte>(std::to_array(
+            {essu::timeout_ms, essu::packet_size, essu::header_data_size,
+             essu::batch_units_number, essu::control_unit_number,
+             essu::unit_per_rekey_number, essu::batch_window_number,
+             essu::skip_batch_window_number, essu::max_batch_handshake_number,
+             essu::min_available_batch_number, essu::max_available_batch_number,
+             essu::max_available_handshake_number, essu::max_session_number,
+             essu::sent_handshake_batch_factor, essu::unit_size, essu::buffer_data_size,
+             essu::payload_data_size})));
+    if (noheap::trivial_empty<std::decay_t<decltype(config.essu_config.keypair)>>::is(
+            config.essu_config.keypair))
+        config.essu_config.keypair =
+            essu::noise_handshake_context::noise_context_type::generate_keypair();
+    if (noheap::trivial_empty<std::decay_t<decltype(config.eddp_config.keypair)>>::is(
+            config.eddp_config.keypair))
+        config.eddp_config.keypair =
+            eddp::noise_handshake_context::noise_context_type::generate_keypair();
+    if (noheap::trivial_empty<std::decay_t<decltype(config.eddp_config.mldsa_keypair)>>::
+            is(config.eddp_config.mldsa_keypair))
+        eddp::mldsa_wrapper::generate_keypair(config.eddp_config.mldsa_keypair);
 }
 
 void xxcore_service::run() {
-    noheap::buffer_type<future_wrapper<void>, workers_number>  workers;
     asio::executor_work_guard<asio::io_context::executor_type> work_guard(
         io.get_executor());
 
-    for (auto &worker : workers)
-        worker = typename std::decay_t<decltype(worker)>{[this] { this->io.run(); }};
-
+    log.info("ESSU EXT field: {}",
+             std::string_view(noheap::hex_encode(config.essu_config.ext)));
     log.info("Start...");
-
     // For testing: will be deleted
     {
-        essu::session_handler action(log.get_handler(), config.local_config);
-        network::udp_stream<essu::session_handler> stream(log.get_handler(), action, io,
-                                                          config.listen_port);
-        scope_guard                                session_stop([&] {
+        noheap::buffer_type<future_wrapper<void>, workers_number> workers;
+        eddp::session_handler eddp_handler(log.get_handler(), config.essu_config,
+                                           config.eddp_config);
+        network::udp_stream<eddp::session_handler::action_type> stream(
+            eddp_handler.get_protocol_action(), io, config.listen_port);
+        scope_guard session_stop([&] {
             stream.close();
             io.stop();
+            for (auto &worker : workers)
+                worker.get();
+            log.info("Stop.");
         });
 
-        for (auto &endpoint_config_pair : config.endpoint_config_s) {
-            action.add_endpoint_config(endpoint_config_pair.second);
-            action.register_new_session(endpoint_config_pair.second);
+        for (auto &worker : workers)
+            worker = typename std::decay_t<decltype(worker)>{[this] { this->io.run(); }};
+        try {
+            stream.open(config.on_ipv6 ? protocol_utils::address::ipv::v4v6
+                                       : protocol_utils::address::ipv::v4);
+        } catch (const network::network_error &excp) {
+            log.error("Failed to open udp stream: {}", excp.what());
         }
 
-        stream.open(config.on_ipv6 ? network::ipv::v4v6 : network::ipv::v4);
-
-        {
-            std::size_t count_received_packets = 0;
-            auto        start                  = std::chrono::steady_clock::now();
-            while (action.is_valid()) {
-                while (action.exist_received_packets()) {
-                    (void) action.pop_packet();
-                    ++count_received_packets;
-                }
-                for (decltype(auto) it = action.get_registered_session_s().cbegin();
-                     it < action.get_registered_session_s().cend(); ++it) {
-                    essu::packet_type pckt;
-                    essu::set_dummy_packet(pckt);
-                    action.push_packet({pckt, it});
-                }
-                for (decltype(auto) it = action.get_incoming_session_s().cbegin();
-                     it < action.get_incoming_session_s().cend(); ++it)
-                    action.register_incoming_session(it);
-
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                if (auto end = std::chrono::steady_clock::now();
-                    std::chrono::duration_cast<std::chrono::seconds>(end - start)
-                    == std::chrono::seconds(1)) {
-                    log.info("Pckts/s: {}", count_received_packets);
-                    start                  = end;
-                    count_received_packets = 0;
-                }
-            }
-            throw action.get_error();
-        }
+        eddp_handler.listen();
     }
-
-    log.info("Stop.");
-
-    for (auto &worker : workers)
-        worker.get();
 }
 json_config::json_config(const log_handler &handler)
     : log(handler.create_proxy({"JSON_CONFIG"})) {
 }
-void json_config::set_buffer_config(const buffer_config_type &buffer, bool new_keypair) {
-    noheap::buffer_bytes_type<BOOST_JSON_STACK_BUFFER_SIZE, noheap::ubyte>
-        json_buffer_tmp;
+void json_config::set_buffer_config(const buffer_config_type &buffer) {
+    noheap::buffer_bytes_type<max_size_config, noheap::ubyte> json_buffer_tmp;
 
     json::static_resource json_mr(json_buffer_tmp.data(), json_buffer_tmp.size());
 
@@ -164,114 +164,193 @@ void json_config::set_buffer_config(const buffer_config_type &buffer, bool new_k
             std::copy(reinterpret_cast<const noheap::rbyte *>(string_key.begin()),
                       reinterpret_cast<const noheap::rbyte *>(string_key.end()),
                       reinterpret_cast<noheap::rbyte *>(buffer_key_hex.begin()));
-            buffer_key = noheap::to_buffer<decltype(buffer_key)>(
-                noheap::hex_decode(buffer_key_hex));
+            buffer_key =
+                noheap::to_bytes<noheap::rbyte>(noheap::hex_decode(buffer_key_hex));
         } else
             std::copy(reinterpret_cast<const noheap::rbyte *>(string_key.begin()),
                       reinterpret_cast<const noheap::rbyte *>(string_key.end()),
                       reinterpret_cast<noheap::rbyte *>(buffer_key.begin()));
     };
+    const auto get_incoming_essu_endpoint_info =
+        [this, &get_bytes_key](const json::object       &object,
+                               essu::endpoint_info_type &endpoint_info) {
+            decltype(auto) incoming_essu_endpoint_object =
+                get_object_field<json::object>(object, incoming_essu_endpoint_string);
+            decltype(auto) string_address_to_bytes =
+                std::bind(&protocol_utils::address::string_address_to_bytes,
+                          get_object_field<std::string_view>(
+                              incoming_essu_endpoint_object, address_string),
+                          std::placeholders::_1);
+            try {
+                endpoint_info.endpoint.address =
+                    string_address_to_bytes(protocol_utils::address::ipv::v4);
+                endpoint_info.endpoint.v = protocol_utils::address::ipv::v4;
+            } catch (...) {
+                endpoint_info.endpoint.address =
+                    string_address_to_bytes(protocol_utils::address::ipv::v6);
+                endpoint_info.endpoint.v = protocol_utils::address::ipv::v6;
+            }
+
+            endpoint_info.endpoint.port =
+                get_object_field<protocol_utils::address::port_type>(
+                    incoming_essu_endpoint_object, port_string);
+            endpoint_info.local_role =
+                noise::get_noise_role(get_object_field<std::string_view>(
+                    incoming_essu_endpoint_object, role_string));
+            get_bytes_key(incoming_essu_endpoint_object, public_key_string,
+                          endpoint_info.public_key);
+        };
 
     config.listen_port =
         get_object_field<std::uint16_t>(global_object, listen_port_string);
     config.on_ipv6 = get_object_field<bool>(global_object, on_ipv6_string);
-    if (new_keypair) {
-        config.local_config.keypair = essu::noise_context_type::generate_keypair();
-    } else {
-        get_bytes_key(global_object, privk_string, config.local_config.keypair.priv);
-        get_bytes_key(global_object, pubk_string, config.local_config.keypair.pub);
+    // essu config
+    {
+        decltype(auto) essu_config_object =
+            get_object_field<json::object>(global_object, essu_config_string);
+        // Gets keypair and psk
+        get_bytes_key(essu_config_object, private_key_string,
+                      config.essu_config.keypair.priv);
+        get_bytes_key(essu_config_object, public_key_string,
+                      config.essu_config.keypair.pub);
+        get_bytes_key(essu_config_object, pre_shared_key_string,
+                      config.essu_config.pre_shared_key, false);
+        // Ext setting will be set after
+    }
+    // eddp config
+    {
+        decltype(auto) eddp_config_object =
+            get_object_field<json::object>(global_object, eddp_config_string);
+        // Gets ecdh and mldsa keypair
+        get_bytes_key(eddp_config_object, private_key_string,
+                      config.eddp_config.keypair.priv);
+        get_bytes_key(eddp_config_object, public_key_string,
+                      config.eddp_config.keypair.pub);
+        get_bytes_key(eddp_config_object, mldsa_private_key_string,
+                      config.eddp_config.mldsa_keypair.priv);
+        get_bytes_key(eddp_config_object, mldsa_public_key_string,
+                      config.eddp_config.mldsa_keypair.pub);
+        get_incoming_essu_endpoint_info(eddp_config_object,
+                                        config.eddp_config.incoming_essu_endpoint_info);
     }
 
-    for (const auto &global_field : global_object) {
-        decltype(auto) global_field_key   = global_field.key();
-        decltype(auto) global_field_value = global_field.value();
+    // eddp endpoints
+    decltype(auto) eddp_endpoints_object =
+        get_object_field<json::object>(global_object, eddp_nodes_string);
+    for (const auto &field : eddp_endpoints_object) {
+        decltype(auto) field_value = field.value();
 
-        if (!global_field_value.is_object())
+        if (!field_value.is_object())
             continue;
+        decltype(auto)                                 object = field_value.as_object();
+        decltype(config_type::node_info_s)::value_type node_info{};
 
-        if (std::find_if(config.endpoint_config_s.begin(), config.endpoint_config_s.end(),
-                         [global_field_key](const auto &el) {
-                             return !std::strcmp(el.first.data(),
-                                                 global_field_key.data());
+        node_info.identity_hash = noheap::hex_decode(
+            noheap::to_buffer<char, sizeof(node_info.identity_hash) * 2>(
+                get_object_field<std::string_view>(object, identity_hash_string)));
+
+        if (std::find_if(config.node_info_s.begin(), config.node_info_s.end(),
+                         [identity_hash = node_info.identity_hash](const auto &el) {
+                             return el.identity_hash == identity_hash;
                          })
-            != config.endpoint_config_s.end())
-            log.throw_and_log<noheap::runtime_error>({}, "Endpoint[{}] is already exist.",
-                                                     global_field_key.data());
+            != config.node_info_s.end())
+            log.throw_and_log<noheap::runtime_error>(
+                {}, "Node[{}] is already exist.",
+                noheap::hex_encode(node_info.identity_hash));
 
-        decltype(config_type::endpoint_config_s)::value_type::second_type
-            endpoint_config{};
-        decltype(config_type::endpoint_config_s)::value_type::first_type
-                       endpoint_config_name{};
-        decltype(auto) object = global_field_value.as_object();
+        get_bytes_key(object, public_key_string, node_info.public_key);
+        get_bytes_key(object, public_key_sign_string, node_info.public_key_sign);
+        get_bytes_key(object, mldsa_public_key_string, node_info.mldsa_public_key);
+        get_incoming_essu_endpoint_info(object, node_info.incoming_essu_endpoint_info);
 
-        std::copy(global_field_key.begin(),
-                  global_field_key.begin()
-                      + std::clamp<std::size_t>(global_field_key.size(), 0,
-                                                endpoint_config_name.size()),
-                  endpoint_config_name.begin());
-        endpoint_config.endpoint.v       = get_object_field<bool>(object, ipv6_string)
-                                               ? network::ipv::v6
-                                               : network::ipv::v4;
-        endpoint_config.endpoint.address = network::utils::string_address_to_bytes(
-            get_object_field<std::string_view>(object, address_string),
-            endpoint_config.endpoint.v);
-        endpoint_config.endpoint.port =
-            get_object_field<network::port_type>(object, port_string);
-        endpoint_config.local_role = noise::get_noise_role(
-            get_object_field<std::string_view>(object, role_string));
-
-        get_bytes_key(object, pubk_string, endpoint_config.public_key);
-        get_bytes_key(object, psk_string, endpoint_config.pre_shared_key, false);
-
-        config.endpoint_config_s.push_back(
-            decltype(config_type::endpoint_config_s)::value_type{endpoint_config_name,
-                                                                 endpoint_config});
+        config.node_info_s.push_back(node_info);
     }
 }
 void json_config::get_buffer_config(buffer_config_type &buffer) {
-    noheap::buffer_bytes_type<BOOST_JSON_STACK_BUFFER_SIZE, noheap::ubyte>
-        json_buffer_tmp;
+    noheap::buffer_bytes_type<max_size_config, noheap::ubyte> json_buffer_tmp;
 
     json::static_resource json_mr(json_buffer_tmp.data(), json_buffer_tmp.size());
     json::serializer      sz(&json_mr);
+    json::value           data(&json_mr);
+    json::object          global_object(&json_mr);
+
     buffer = {};
 
-    json::value  data;
-    json::object global_object;
+    static constexpr auto make_string = [](auto &&buffer, auto &memory_resource) {
+        return json::string(buffer.data(), sizeof(buffer), &memory_resource);
+    };
+    static constexpr auto make_string_nt = [](auto &&buffer, auto &memory_resource) {
+        auto buffer_nt_tmp = noheap::to_null_terminated(buffer);
+        return json::string(buffer_nt_tmp.data(), std::strlen(buffer_nt_tmp.data()),
+                            &memory_resource);
+    };
+    const auto get_essu_endpoint_json_pair = [&](const essu::endpoint_info_type
+                                                     &endpoint_info) {
+        return std::pair{
+            incoming_essu_endpoint_string,
+            json::object(
+                {{address_string,
+                  make_string_nt(
+                      protocol_utils::address::bytes_address_to_string(
+                          endpoint_info.endpoint.address, endpoint_info.endpoint.v),
+                      json_mr)},
+                 {port_string, endpoint_info.endpoint.port},
+                 {role_string,
+                  make_string_nt(noise::get_noise_role_string(endpoint_info.local_role),
+                                 json_mr)},
+                 {public_key_string,
+                  make_string(noheap::hex_encode(endpoint_info.public_key), json_mr)}},
+                &json_mr)};
+    };
 
     global_object.emplace(listen_port_string, config.listen_port);
     global_object.emplace(on_ipv6_string, config.on_ipv6);
-    global_object.emplace(privk_string, std::string_view(noheap::hex_encode(
-                                            config.local_config.keypair.priv)));
-    global_object.emplace(pubk_string, std::string_view(noheap::hex_encode(
-                                           config.local_config.keypair.pub)));
+    global_object.emplace(
+        essu_config_string,
+        json::object(
+            {{private_key_string,
+              make_string(noheap::hex_encode(config.essu_config.keypair.priv), json_mr)},
+             {public_key_string,
+              make_string(noheap::hex_encode(config.essu_config.keypair.pub), json_mr)},
+             {pre_shared_key_string,
+              make_string_nt(noheap::bytes_to<noheap::buffer_chars_type<sizeof(
+                                 config.essu_config.pre_shared_key)>>(
+                                 config.essu_config.pre_shared_key),
+                             json_mr)}},
+            &json_mr));
+    global_object.emplace(
+        eddp_config_string,
+        json::object(
+            {{private_key_string,
+              make_string(noheap::hex_encode(config.eddp_config.keypair.priv), json_mr)},
+             {public_key_string,
+              make_string(noheap::hex_encode(config.eddp_config.keypair.pub), json_mr)},
+             {mldsa_private_key_string,
+              make_string(noheap::hex_encode(config.eddp_config.mldsa_keypair.priv),
+                          json_mr)},
+             {mldsa_public_key_string,
+              make_string(noheap::hex_encode(config.eddp_config.mldsa_keypair.pub),
+                          json_mr)},
+             get_essu_endpoint_json_pair(config.eddp_config.incoming_essu_endpoint_info)},
+            &json_mr));
 
-    for (const auto &endpoint_config_pair : config.endpoint_config_s) {
-        decltype(auto) endpoint_config_name = endpoint_config_pair.first;
-        decltype(auto) endpoint_config      = endpoint_config_pair.second;
+    global_object.emplace(eddp_nodes_string, json::object(&json_mr));
 
-        global_object.emplace(
-            std::string_view(endpoint_config_name.data()),
-            json::object{
-                {ipv6_string, endpoint_config.endpoint.v == network::ipv::v6},
-                {address_string, std::string_view(network::utils::bytes_address_to_string(
-                                                      endpoint_config.endpoint.address,
-                                                      endpoint_config.endpoint.v)
-                                                      .data())},
-                {port_string, endpoint_config.endpoint.port},
-                {role_string, noise::get_noise_role_string(endpoint_config.local_role)},
-
-                {pubk_string,
-                 endpoint_config.public_key
-                         != std::decay_t<decltype(endpoint_config.public_key)>{}
-                     ? std::string_view(noheap::hex_encode(endpoint_config.public_key))
-                     : ""},
-                {psk_string,
-                 std::string_view(
-                     noheap::to_buffer<const noheap::buffer_chars_type<
-                         noheap::buffer_size<decltype(endpoint_config.pre_shared_key)>>>(
-                         endpoint_config.pre_shared_key)
-                         .data())}});
+    decltype(auto) eddp_nodes_object = global_object.at(eddp_nodes_string).as_object();
+    for (const auto &node_info : config.node_info_s) {
+        eddp_nodes_object.emplace(
+            std::string_view(noheap::hex_encode(node_info.identity_hash)),
+            json::object(
+                {{identity_hash_string,
+                  make_string(noheap::hex_encode(node_info.identity_hash), json_mr)},
+                 {public_key_string,
+                  make_string(noheap::hex_encode(node_info.public_key), json_mr)},
+                 {public_key_sign_string,
+                  make_string(noheap::hex_encode(node_info.public_key_sign), json_mr)},
+                 {mldsa_public_key_string,
+                  make_string(noheap::hex_encode(node_info.mldsa_public_key), json_mr)},
+                 get_essu_endpoint_json_pair(node_info.incoming_essu_endpoint_info)},
+                &json_mr));
     }
 
     data.emplace_object() = global_object;
@@ -304,6 +383,11 @@ T json_config::get_object_field(const json::object    &object,
             log.throw_and_log<noheap::runtime_error>({}, "Field[{}] must be string.",
                                                      field_string);
         return field.as_string();
+    } else if constexpr (std::same_as<T, json::object>) {
+        if (!field.is_object())
+            log.throw_and_log<noheap::runtime_error>({}, "Field[{}] must be object.",
+                                                     field_string);
+        return field.as_object();
     } else
         static_assert(false, "Invalid T type.");
 }

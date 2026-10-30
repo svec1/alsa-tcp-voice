@@ -39,8 +39,9 @@ public:
         noise::noise_role _role, noise::buffer_prologue_extention_type _ext,
         const noise_context_type::buffer_key_type &_remote_public_key,
         const noise::buffer_pre_shared_key_type   &_pre_shared_key,
-        const noise_context_type::keypair_type    &_local_keypair);
-    inline noise_handshake_context(noise_handshake_context &&) = default;
+        const noise_context_type::keypair_type    &_local_keypair) noexcept;
+    inline noise_handshake_context(noise_handshake_context &&) noexcept     = default;
+    noise_handshake_context &operator=(noise_handshake_context &&) noexcept = default;
 
 public:
     template<noheap::Buffer_bytes TBuffer>
@@ -55,8 +56,6 @@ public:
     inline std::uint64_t                              get_handshake_id() const;
     inline buffer_current_state_hash_type             get_current_state_hash() const;
     inline const noise_context_type::buffer_key_type &get_remote_public_key() const;
-    inline typename noise_context_type::template hash_state<config_hash_type>                                               &
-        get_hash_state();
     inline typename noise_context_type::cipher_state &get_payload_cipher_state();
     inline typename noise_context_type::cipher_state &get_header_cipher_state_sender();
     inline typename noise_context_type::cipher_state &get_header_cipher_state_receiver();
@@ -69,6 +68,9 @@ public:
     static inline noise::buffer_type<buffer_size> derive_header_obfs_key(
         typename noise_handshake_context::noise_context_type::cipher_state
             &header_cipher_state);
+    static inline const typename noise_context_type::template hash_state<
+        config_hash_type> &
+        get_hash_state();
 
 private:
     inline void check_noise_action(noise::noise_action expected);
@@ -84,9 +86,6 @@ private:
     typename noise_context_type::cipher_state header_cipher_state_sender;
     typename noise_context_type::cipher_state header_cipher_state_receiver;
     typename noise_context_type::random_state random_state;
-    noise_context_type::template hash_state<config_hash_type> hash_state;
-    noise_context_type::template hash_state<current_state_hash_type>
-        current_state_hash_state;
 
     noise::noise_role                       role;
     noise::buffer_prologue_extention_type   ext;
@@ -111,7 +110,7 @@ noise_handshake_context<_config>::noise_handshake_context(
     noise::noise_role _role, noise::buffer_prologue_extention_type _ext,
     const noise_context_type::buffer_key_type &_remote_public_key,
     const noise::buffer_pre_shared_key_type   &_pre_shared_key,
-    const noise_context_type::keypair_type    &_local_keypair)
+    const noise_context_type::keypair_type    &_local_keypair) noexcept
     : role(_role), ext(_ext), remote_public_key(_remote_public_key),
       pre_shared_key(_pre_shared_key), local_keypair(_local_keypair) {
 }
@@ -223,9 +222,11 @@ typename noise_handshake_context<_config>::noise_context_type::cipher_state &
     return header_cipher_state_receiver;
 }
 template<noise::noise_context_config _config>
-typename noise_handshake_context<_config>::noise_context_type::template hash_state<
+const typename noise_handshake_context<_config>::noise_context_type::template hash_state<
     noise_handshake_context<_config>::config_hash_type> &
     noise_handshake_context<_config>::get_hash_state() {
+    static const typename noise_context_type::template hash_state<config_hash_type>
+        hash_state;
     return hash_state;
 }
 template<noise::noise_context_config _config>
@@ -254,26 +255,22 @@ std::uint16_t noise_handshake_context<_config>::get_available_batch_number() con
 template<noise::noise_context_config _config>
 noise_handshake_context<_config>::buffer_current_state_hash_type
     noise_handshake_context<_config>::get_current_state_hash() const {
+    static const typename noise_context_type::template hash_state<current_state_hash_type>
+                                   current_state_hash_state;
     buffer_current_state_hash_type current_state_hash{};
 
     noheap::transform_buffers(current_state_hash, ext, std::bit_xor{});
     noheap::transform_buffers(current_state_hash, remote_public_key, std::bit_xor{});
     noheap::transform_buffers(current_state_hash, pre_shared_key, std::bit_xor{});
     noheap::transform_buffers(current_state_hash, unique_value, std::bit_xor{});
-    noheap::transform_buffers(
-        current_state_hash,
-        noheap::to_buffer<const noheap::buffer_bytes_type<sizeof(available_batch_number),
-                                                          noheap::rbyte>>(
-            available_batch_number),
-        std::bit_xor{});
-    noheap::transform_buffers(
-        current_state_hash,
-        noheap::to_buffer<
-            const noheap::buffer_bytes_type<sizeof(handshake_id), noheap::rbyte>>(
-            handshake_id),
-        std::bit_xor{});
+    noheap::transform_buffers(current_state_hash,
+                              noheap::to_bytes<noheap::rbyte>(available_batch_number),
+                              std::bit_xor{});
+    noheap::transform_buffers(current_state_hash,
+                              noheap::to_bytes<noheap::rbyte>(handshake_id),
+                              std::bit_xor{});
 
-    return current_state_hash_state.get_hash(hash_state.get_hash(current_state_hash));
+    return current_state_hash_state.get_hash(current_state_hash);
 }
 template<noise::noise_context_config _config>
 std::uint64_t noise_handshake_context<_config>::get_handshake_id() const {
@@ -318,7 +315,7 @@ void noise_handshake_context<_config>::stop() {
     // If local rpk is non empty it checks rpk from handshake, for XX pattern
     if (auto handshake_remote_public_key = noise_context.get_remote_public_key();
         handshake_remote_public_key != remote_public_key) {
-        if (remote_public_key == noise_context_type::buffer_key_type{})
+        if (remote_public_key == typename noise_context_type::buffer_key_type{})
             remote_public_key = handshake_remote_public_key;
         else
             throw noheap::runtime_error("Invalid remote public key from handshake.");
@@ -368,6 +365,7 @@ void noise_handshake_context<_config>::check_noise_action(noise::noise_action ex
 // Generates ephemeral header obfuscation key + ephmeral obfuscation key for HS1
 template<noise::noise_context_config _config>
 void noise_handshake_context<_config>::generate_pair_ephemeral_obfs_key() {
+    decltype(auto)                            hash_state = get_hash_state();
     typename noise_context_type::cipher_state cipher_tmp;
     noise::buffer_type<noheap::buffer_size<typename noise_context_type::buffer_key_type>
                        + config.mac_size>
@@ -378,7 +376,7 @@ void noise_handshake_context<_config>::generate_pair_ephemeral_obfs_key() {
         keystream{};
 
     // Mixes the shared_handshake_value with own and remote public keys
-    if (remote_public_key != noise_context_type::buffer_key_type{}) {
+    if (remote_public_key != typename noise_context_type::buffer_key_type{}) {
         noheap::transform_buffers(shared_handshake_value, local_keypair.pub,
                                   std::bit_xor{});
         noheap::transform_buffers(shared_handshake_value, remote_public_key,
@@ -389,7 +387,7 @@ void noise_handshake_context<_config>::generate_pair_ephemeral_obfs_key() {
     cipher_tmp.encrypt_buffer.set(shared_handshake_value,
                                   shared_handshake_value.size() - config.mac_size);
     cipher_tmp.set_encrypt_key(
-        noheap::clip_buffer<32, 0>(hash_state.get_hash(unique_value)));
+        noheap::clip_buffer_bytes<32, 0>(hash_state.get_hash(unique_value)));
     cipher_tmp.set_encrypt_nonce({});
     cipher_tmp.set_encrypt_counter_block(handshake_attempt_number);
     cipher_tmp.encrypt({});
@@ -398,14 +396,14 @@ void noise_handshake_context<_config>::generate_pair_ephemeral_obfs_key() {
     // shared_handshake_value
     cipher_tmp.encrypt_buffer.set(keystream, keystream.size() - config.mac_size);
     cipher_tmp.set_encrypt_key(
-        noheap::clip_buffer<32, 0>(hash_state.get_hash(shared_handshake_value)));
+        noheap::clip_buffer_bytes<32, 0>(hash_state.get_hash(shared_handshake_value)));
     cipher_tmp.set_encrypt_nonce({});
     cipher_tmp.encrypt({});
 
     // Gets two ephemeral header obfuscation keys
-    auto header_obfs_key1 = noheap::clip_buffer<
+    auto header_obfs_key1 = noheap::clip_buffer_bytes<
         noheap::buffer_size<typename noise_context_type::buffer_key_type>, 0>(keystream);
-    auto header_obfs_key2 = noheap::clip_buffer<
+    auto header_obfs_key2 = noheap::clip_buffer_bytes<
         noheap::buffer_size<typename noise_context_type::buffer_key_type>,
         noheap::buffer_size<typename noise_context_type::buffer_key_type>>(keystream);
 
@@ -422,8 +420,8 @@ void noise_handshake_context<_config>::generate_pair_ephemeral_obfs_key() {
 
     // Sets available batch number and handshake id
     available_batch_number = 0;
-    handshake_id ^= noheap::represent_bytes<std::uint64_t>(
-        noheap::clip_buffer<
+    handshake_id ^= noheap::bytes_to<std::uint64_t>(
+        noheap::clip_buffer_bytes<
             sizeof(std::uint64_t),
             noheap::buffer_size<typename noise_context_type::buffer_key_type> * 2>(
             keystream));
@@ -435,6 +433,8 @@ void noise_handshake_context<_config>::generate_pair_ephemeral_obfs_key() {
 template<noise::noise_context_config _config>
 void noise_handshake_context<
     _config>::noise_handshake_context::generate_posthandshake_unique_values() {
+    decltype(auto) hash_state = get_hash_state();
+
     // Mixes the current handshake payload with the unique value
     noheap::transform_buffers(handshake_payload, unique_value, std::bit_xor{});
 
@@ -448,19 +448,19 @@ void noise_handshake_context<
 
     // Handles the first unique_value
     {
-        handshake_id ^= noheap::represent_bytes<std::uint64_t>(
-            noheap::clip_buffer<sizeof(std::uint64_t), sizeof(std::uint16_t)>(
+        handshake_id ^= std::bit_cast<std::uint64_t>(
+            noheap::clip_buffer_bytes<sizeof(std::uint64_t), sizeof(std::uint16_t)>(
                 unique_value));
 
         // Gets two nonce values
         typename noise_context_type::buffer_nonce_type value1 =
-            noheap::represent_bytes<noise_context_type::buffer_nonce_type>(
-                noheap::clip_buffer<
+            noheap::represent_bytes<typename noise_context_type::buffer_nonce_type>(
+                noheap::clip_buffer_bytes<
                     noheap::buffer_size<typename noise_context_type::buffer_nonce_type>,
                     sizeof(std::uint16_t) + sizeof(std::uint64_t)>(unique_value));
         typename noise_context_type::buffer_nonce_type value2 =
-            noheap::represent_bytes<noise_context_type::buffer_nonce_type>(
-                noheap::clip_buffer<
+            noheap::represent_bytes<typename noise_context_type::buffer_nonce_type>(
+                noheap::clip_buffer_bytes<
                     noheap::buffer_size<typename noise_context_type::buffer_nonce_type>,
                     sizeof(std::uint16_t) + sizeof(std::uint64_t)
                         + noheap::buffer_size<
@@ -486,17 +486,17 @@ void noise_handshake_context<
                                                   keystream{};
         typename noise_context_type::cipher_state cipher_tmp;
         cipher_tmp.set_encrypt_key(
-            noheap::clip_buffer<
+            noheap::clip_buffer_bytes<
                 noheap::buffer_size<typename noise_context_type::buffer_key_type>, 0>(
                 unique_value_two));
         cipher_tmp.encrypt_buffer.set(keystream, keystream.size() - config.mac_size);
         cipher_tmp.encrypt({});
 
         // Gets two header obfuscation keys
-        auto header_obfs_key1 = noheap::clip_buffer<
+        auto header_obfs_key1 = noheap::clip_buffer_bytes<
             noheap::buffer_size<typename noise_context_type::buffer_key_type>, 0>(
             keystream);
-        auto header_obfs_key2 = noheap::clip_buffer<
+        auto header_obfs_key2 = noheap::clip_buffer_bytes<
             noheap::buffer_size<typename noise_context_type::buffer_key_type>,
             noheap::buffer_size<typename noise_context_type::buffer_key_type>>(keystream);
 
@@ -522,8 +522,7 @@ noise::buffer_type<buffer_size> noise_handshake_context<_config>::derive_header_
                                            obfs_key_tmp.size() - config.mac_size);
     header_cipher_state.encrypt({});
 
-    return noheap::to_buffer<decltype(derive_header_obfs_key(header_cipher_state))>(
-        obfs_key_tmp);
+    return noheap::represent_bytes<decltype(derive_header_obfs_key<buffer_size>(header_cipher_state))>(obfs_key_tmp);
 }
 
 #endif

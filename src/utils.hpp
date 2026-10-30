@@ -1,12 +1,15 @@
 #ifndef UTILS_HPP
 #define UTILS_HPP
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <boost/stacktrace.hpp>
 #include <chrono>
 #include <cmath>
@@ -16,6 +19,7 @@
 #include <format>
 #include <functional>
 #include <future>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -73,7 +77,7 @@ using buffer_chars_type = buffer_type<char, buffer_size>;
 template<typename T>
 concept Buffer =
     std::same_as<std::decay_t<T>, buffer_type<typename std::decay_t<T>::value_type,
-                                              std::tuple_size_v<std::decay_t<T>>>>;
+                                              std::decay_t<T>{}.size()>>;
 template<Buffer T>
 constexpr std::size_t buffer_size = std::tuple_size_v<std::decay_t<T>>;
 template<Buffer T>
@@ -90,17 +94,42 @@ concept Buffer_chars = std::same_as<std::decay_t<T>, buffer_chars_type<buffer_si
 template<typename T>
 concept Buffer_bytes_or_chars = Buffer_bytes<T> || Buffer_chars<T>;
 
-template<Buffer TReturn, typename TSource>
-    requires(buffer_size<TReturn> <= sizeof(TSource))
-constexpr TReturn to_buffer(TSource &&el) noexcept {
-    return *reinterpret_cast<std::remove_reference_t<TReturn> *>(&el);
+template<typename TReturn, Buffer_bytes TSource>
+    requires std::is_nothrow_default_constructible_v<TReturn>
+constexpr TReturn bytes_to(TSource &&buffer) noexcept {
+    std::decay_t<TReturn> object;
+    if constexpr (buffer.size() >= sizeof(TReturn))
+        std::memcpy(&object, buffer.data(), sizeof(object));
+    else
+        std::memcpy(&object, buffer.data(), buffer.size());
+    return object;
 }
-template<std::size_t output_size, std::size_t begin, Buffer TSource>
+template<Byte TByte, Buffer_bytes TSource>
+constexpr decltype(auto) represent_buffer_bytes(TSource &&buffer) noexcept {
+    using return_type = buffer_bytes_type<buffer_size<TSource>, TByte>;
+    return *reinterpret_cast<
+        std::conditional_t<std::is_const_v<std::remove_reference_t<TSource>>,
+                           std::add_const_t<return_type>, return_type> *>(buffer.data());
+}
+template<Buffer_bytes TReturn, Buffer TSource>
+    requires(buffer_size<TSource> >= sizeof(TReturn))
+constexpr decltype(auto) represent_bytes(TSource &&buffer) noexcept {
+    return *reinterpret_cast<
+        std::conditional_t<std::is_const_v<std::remove_reference_t<TSource>>,
+                           std::add_const_t<TReturn>, TReturn> *>(buffer.data());
+}
+template<Byte TByte, typename TSource>
+constexpr buffer_bytes_type<sizeof(TSource), TByte> to_bytes(TSource &&el) noexcept {
+    decltype(to_bytes<TByte>(el)) buffer_tmp;
+    std::memcpy(&buffer_tmp, &el, sizeof(buffer_tmp));
+    return buffer_tmp;
+}
+template<std::size_t output_size, std::size_t begin, Buffer_bytes TSource>
     requires(begin + output_size <= buffer_size<TSource>)
-constexpr noheap::buffer_type<typename std::decay_t<TSource>::value_type, output_size>
-    clip_buffer(TSource &&buffer) noexcept {
-    return *(reinterpret_cast<decltype(clip_buffer<output_size, begin, TSource>(
-                 std::forward<TSource>(buffer))) *>(buffer.begin() + begin));
+constexpr decltype(auto) clip_buffer_bytes(TSource &&buffer) noexcept {
+    return *(&represent_bytes<std::remove_reference_t<
+                 buffer_bytes_type<output_size, buffer_value_type<TSource>>>>(buffer)
+             + begin);
 }
 
 template<Buffer TReturn, Buffer TSource>
@@ -126,11 +155,19 @@ constexpr buffer_type<T, size> to_buffer(std::string_view string) noexcept {
 
     return buffer_bytes;
 }
+template<Buffer_chars TSource>
+constexpr buffer_chars_type<buffer_size<TSource> + 1>
+    to_null_terminated(TSource &&buffer) {
+    decltype(to_null_terminated(buffer)) buffer_tmp;
+    std::memcpy(&buffer_tmp, &buffer, buffer.size());
+    *(buffer_tmp.end() - 1) = '\0';
+    return buffer_tmp;
+}
 
 template<Buffer_bytes TSource>
 constexpr buffer_chars_type<buffer_size<TSource> * 2>
     hex_encode(TSource &&buffer) noexcept {
-    decltype(hex_encode(buffer)) buffer_tmp{};
+    decltype(hex_encode(buffer)) buffer_tmp;
 
     for (std::size_t i = 0, j = 0; i < buffer_tmp.size() - 1; i += 2, ++j) {
         static constexpr auto to_hex = [](ubyte ch) {
@@ -145,26 +182,20 @@ constexpr buffer_chars_type<buffer_size<TSource> * 2>
 }
 template<Buffer_chars TSource>
     requires(buffer_size<TSource> % 2 == 0)
-constexpr buffer_type<ubyte, buffer_size<TSource> / 2>
+constexpr buffer_type<rbyte, buffer_size<TSource> / 2>
     hex_decode(TSource &&buffer) noexcept {
-    decltype(hex_decode(buffer)) buffer_tmp{};
+    decltype(hex_decode(buffer)) buffer_tmp;
 
     for (std::size_t i = 0, j = 0; i < buffer.size() - 1; i += 2, ++j) {
         // https://lemire.me/blog/2019/04/17/parsing-short-hexadecimal-strings-efficiently/
         static constexpr auto convertone = [](ubyte ch) {
-            return static_cast<ubyte>((ch & 0xf) + (9 * (ch >> 6)));
+            return static_cast<rbyte>((ch & 0xf) + (9 * (ch >> 6)));
         };
 
         buffer_tmp[j] = (convertone(buffer[i]) << 4) | convertone(buffer[i + 1]);
     }
 
     return buffer_tmp;
-}
-
-template<typename TReturn, Buffer TSource>
-    requires(!std::is_pointer_v<TReturn> && buffer_size<TSource> >= sizeof(TReturn))
-constexpr TReturn represent_bytes(TSource &&buffer) noexcept {
-    return *reinterpret_cast<std::decay_t<TReturn> *>(&buffer);
 }
 
 template<Buffer TSource_one, Buffer TSource_two, typename Func>
@@ -176,6 +207,16 @@ void transform_buffers(TSource_one &&buffer_one, TSource_two &&buffer_two, Func 
                                                  buffer_two.size()),
                    buffer_two.begin(), buffer_one.begin(), func);
 }
+
+template<typename T>
+    requires std::is_nothrow_default_constructible_v<T>
+class trivial_empty {
+public:
+    static constexpr bool is(const T &object) {
+        static constexpr T empty_object{};
+        return !std::memcmp(&object, &empty_object, sizeof(object));
+    }
+};
 
 class const_error : public std::exception {
 public:
@@ -291,12 +332,10 @@ public:
 public:
     const char *what() const noexcept override { return buffer.data(); }
     bool        is_set() const noexcept { return set; }
-    bool        owner_is_set() const noexcept { return owner_set; }
 
 private:
     buffer_type buffer{};
     bool        set{};
-    bool        owner_set{};
 };
 
 class runtime_error : public error {
@@ -324,6 +363,13 @@ public:
 
     using value_type  = T;
     using buffer_type = std::array<value_type, buffer_size()>;
+
+protected:
+    basic_array()                               = default;
+    basic_array(const basic_array &)            = default;
+    basic_array(basic_array &&)                 = default;
+    basic_array &operator=(const basic_array &) = default;
+    basic_array &operator=(basic_array &&)      = default;
 
 protected:
     buffer_type buffer;
@@ -380,6 +426,81 @@ public:
         return this->buffer;
     }
 };
+
+template<Buffer TBuffer_source, Buffer TBuffer_discrete>
+class basic_buffer_discrete : public basic_array<typename TBuffer_source::value_type,
+                                                 buffer_size<TBuffer_source>> {
+public:
+    using buffer_discrete_type = TBuffer_discrete;
+
+public:
+    basic_buffer_discrete() = default;
+    basic_buffer_discrete(noheap::buffer_type<typename TBuffer_source::value_type,
+                                              buffer_size<TBuffer_source>>
+                              _buffer)
+        : basic_array<typename TBuffer_source::value_type,
+                      buffer_size<TBuffer_source>>::buffer(_buffer) {}
+
+public:
+    template<typename T>
+    decltype(auto) get_buffer(this T &&_this) noexcept {
+        return (_this.buffer);
+    }
+    void        reset() noexcept { offset_buffer = 0; }
+    std::size_t size() const noexcept {
+        return this->buffer_size() - this->offset_buffer;
+    }
+
+protected:
+    std::size_t offset_buffer{};
+};
+template<Buffer TBuffer_source, Buffer TBuffer_discrete>
+class buffer_discrete_setting
+    : public basic_buffer_discrete<TBuffer_source, TBuffer_discrete> {
+public:
+    using basic_buffer_discrete<TBuffer_source, TBuffer_discrete>::basic_buffer_discrete;
+
+public:
+    void set(typename buffer_discrete_setting::buffer_discrete_type &&buffer_discrete) {
+        using buffer_discrete_type =
+            typename buffer_discrete_setting::buffer_discrete_type;
+
+        noheap::ssize_t diff = this->buffer.size() - this->offset_buffer;
+        if (diff - buffer_size<buffer_discrete_type> < 0)
+            throw logic_error("Setting has reached end.");
+
+        std::size_t copying_size = diff <= noheap::ssize_t(buffer_discrete.size())
+                                       ? diff
+                                       : buffer_discrete.size();
+        std::memcpy(&this->buffer + this->offset_buffer, &buffer_discrete, copying_size);
+        this->offset_buffer += copying_size;
+    }
+};
+template<Buffer TBuffer_source, Buffer TBuffer_discrete>
+class buffer_discrete_getting
+    : public basic_buffer_discrete<TBuffer_source, TBuffer_discrete> {
+public:
+    using basic_buffer_discrete<TBuffer_source, TBuffer_discrete>::basic_buffer_discrete;
+
+public:
+    typename buffer_discrete_getting::buffer_discrete_type get() {
+        using buffer_discrete_type =
+            typename buffer_discrete_getting::buffer_discrete_type;
+
+        noheap::ssize_t diff = this->buffer.size() - this->offset_buffer;
+        if (diff - buffer_size<buffer_discrete_type> < 0)
+            throw logic_error("Getting has reached end.");
+
+        buffer_discrete_type buffer_discrete{};
+        std::size_t copying_size = diff <= noheap::ssize_t(buffer_discrete.size())
+                                       ? diff
+                                       : buffer_discrete.size();
+        std::memcpy(&buffer_discrete, &this->buffer + this->offset_buffer, copying_size);
+        this->offset_buffer += copying_size;
+        return buffer_discrete;
+    }
+};
+
 template<typename T, std::size_t _buffer_size>
 class monotonic_array : public basic_array<T, _buffer_size> {
 public:
@@ -409,9 +530,19 @@ public:
     }
 
 public:
-    std::size_t    size() const { return count_pushed; }
-    iterator       begin() { return this->buffer.begin(); }
-    iterator       end() { return this->buffer.begin() + count_pushed; }
+    std::size_t size() const { return count_pushed; }
+    template<typename _T>
+    decltype(auto) data(this _T &&_this) {
+        return _this.buffer.data();
+    }
+    template<typename _T>
+    decltype(auto) begin(this _T &&_this) {
+        return _this.buffer.begin();
+    }
+    template<typename _T>
+    decltype(auto) end(this _T &&_this) {
+        return _this.buffer.begin() + _this.count_pushed;
+    }
     iterator       bend() { return this->buffer.end(); }
     const_iterator begin() const { return this->buffer.cbegin(); }
     const_iterator end() const { return this->buffer.cbegin() + count_pushed; }
@@ -544,7 +675,7 @@ public:
     }
 
 public:
-    template<typename _T>
+    template<typename _T, typename R>
         requires std::same_as<std::decay_t<_T>, monotonic_placement_new_array>
     class base_iterator {
         friend class monotonic_placement_new_array;
@@ -557,8 +688,7 @@ public:
         using iterator_category = std::forward_iterator_tag;
 
     private:
-        explicit base_iterator(_T *_array_p, std::size_t _it)
-            : array_p(_array_p), it(_it) {}
+        explicit base_iterator(_T &_array, std::size_t _it) : array_p(&_array), it(_it) {}
 
     public:
         base_iterator() noexcept                                      = default;
@@ -567,24 +697,20 @@ public:
 
     public:
         decltype(auto) operator++() {
-            ++it;
+            ++this->it;
             return *this;
         }
         decltype(auto) operator--() {
-            --it;
+            --this->it;
             return *this;
         }
         auto operator++(int) {
             base_iterator retval = *this;
-            ++(*this);
+            ++this->it;
             return retval;
         }
-        decltype(auto) operator+(std::size_t _it) const {
-            return iterator(array_p, it + _it);
-        }
-        decltype(auto) operator-(std::size_t _it) const {
-            return iterator(array_p, it - _it);
-        }
+        decltype(auto) operator+(std::size_t _it) const { return R(*array_p, it + _it); }
+        decltype(auto) operator-(std::size_t _it) const { return R(*array_p, it - _it); }
         auto operator<=>(const base_iterator &other) const { return it <=> other.it; }
         bool operator==(const base_iterator &other) const {
             return array_p == other.array_p && it == other.it;
@@ -596,21 +722,29 @@ public:
         _T         *array_p{};
         std::size_t it{};
     };
-    class const_iterator;
-    class iterator : public base_iterator<monotonic_placement_new_array> {
+
+    class const_iterator
+        : public base_iterator<const monotonic_placement_new_array, const_iterator> {
     public:
-        using base_iterator<monotonic_placement_new_array>::base_iterator;
-        operator const_iterator() { return const_iterator(this->array_p, this->it); }
-    };
-    class const_iterator : public base_iterator<const monotonic_placement_new_array> {
-    public:
-        using base_iterator<const monotonic_placement_new_array>::base_iterator;
+        using base_iterator<const monotonic_placement_new_array,
+                            const_iterator>::base_iterator;
     };
 
-    decltype(auto) begin() { return iterator(this, 0); }
-    decltype(auto) end() { return iterator(this, this->size()); }
-    decltype(auto) cbegin() const { return const_iterator(this, 0); }
-    decltype(auto) cend() const { return const_iterator(this, this->size()); }
+    class iterator : public base_iterator<monotonic_placement_new_array, iterator> {
+    public:
+        using base_iterator<monotonic_placement_new_array, iterator>::base_iterator;
+        operator const_iterator() const {
+            return const_iterator(*this->array_p, this->it);
+        }
+    };
+
+public:
+    decltype(auto) begin() { return iterator(*this, 0); }
+    decltype(auto) begin() const { return const_iterator(*this, 0); }
+    decltype(auto) end() { return iterator(*this, this->size()); }
+    decltype(auto) end() const { return const_iterator(*this, this->size()); }
+    decltype(auto) cbegin() const noexcept { return const_iterator(*this, 0); }
+    decltype(auto) cend() const noexcept { return const_iterator(*this, this->size()); }
 
 public:
     template<typename... Args>
@@ -636,7 +770,8 @@ public:
         }
 
         ++count_pushed;
-        ::new (reinterpret_cast<void *>(const_cast<T *>(&(*it)))) T(std::forward<Args>(args)...);
+        ::new (reinterpret_cast<void *>(const_cast<T *>(&(*it))))
+            T(std::forward<Args>(args)...);
     }
 
     template<typename _T>
@@ -1014,18 +1149,17 @@ private:
 template<typename Func>
 future_wrapper(Func &&func) -> future_wrapper<std::invoke_result_t<std::decay_t<Func>>>;
 
-class scope_guard {
-    using callback_type = std::function<void()>;
-
+template<typename Func>
+class scope_guard : noncopyable, nonmoveable {
 public:
-    scope_guard(callback_type &&_callback) : callback(_callback) {}
-    scope_guard(scope_guard &&other) : callback(other.callback) { other.callback = {}; }
-    scope_guard(const scope_guard &other) = delete;
-
-    ~scope_guard() { callback(); }
+    template<typename _Func>
+    scope_guard(_Func &&_func) : func(_func) {}
+    ~scope_guard() { func(); }
 
 private:
-    callback_type callback;
+    Func func;
 };
+template<typename Func>
+scope_guard(Func &&func) -> scope_guard<std::decay_t<Func>>;
 
 #endif

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.5 FATAL_ERROR)
 
+option(XXCORE_USE_AUDIO "Use audio interface." OFF)
 option(XXCORE_SNDIO "Use sndio audio interface." OFF)
-option(XXCORE_NOTUSE_AUDIO "Do not use audio class." OFF)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS YES)
 set(CMAKE_CXX_STANDARD 23)
@@ -33,7 +33,7 @@ include(${MLDSA_DIR})
 message(STATUS "Use MLDSA-${MLDSA_NATIVE_TYPE} type.")
 
 add_executable(${XXCORE} ${SRC_FILES})
-target_compile_options(${XXCORE} PRIVATE -Wall -Wextra -Wpedantic -pthread -O1)
+target_compile_options(${XXCORE} PRIVATE -Wall -Wextra -Wpedantic -pthread -O3 -g)
 target_link_options(${XXCORE} PRIVATE -rdynamic)
 target_include_directories(
     ${XXCORE}
@@ -53,7 +53,7 @@ target_link_libraries(
 )
 
 set(XXCORE_AUDIO_SYSTEM "UNDEFINED")    
-if(NOT ${XXCORE_NOTUSE_AUDIO})
+if(${XXCORE_USE_AUDIO})
     if(${XXCORE_SNDIO} AND (LINUX OR BSD))
 	    find_library(LIBSNDIO NAMES sndio)
         if("${LIBSNDIO}" STREQUAL "LIBSNDIO-NOTFOUND")	

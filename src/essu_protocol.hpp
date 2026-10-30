@@ -18,19 +18,19 @@ struct session_info_type : noncopyable {
     };
 
 protected:
-    session_info_type(
-        network::native_endpoint _remote_endpoint, noise::noise_role _role,
-        noise::buffer_prologue_extention_type _ext,
-        const noise_handshake_context::noise_context_type::buffer_key_type
-                                                &_remote_public_key,
-        const noise::buffer_pre_shared_key_type &_pre_shared_key,
-        const noise_handshake_context::noise_context_type::keypair_type &_local_keypair)
+    session_info_type(protocol_utils::native_endpoint _remote_endpoint,
+                      noise::noise_role _role, noise::buffer_prologue_extention_type _ext,
+                      const noise_handshake_context::noise_context_type::buffer_key_type
+                                                              &_remote_public_key,
+                      const noise::buffer_pre_shared_key_type &_pre_shared_key,
+                      const noise_handshake_context::noise_context_type::keypair_type
+                          &_local_keypair) noexcept
         : remote_endpoint(_remote_endpoint),
           handshake_context(_role, _ext, _remote_public_key, _pre_shared_key,
                             _local_keypair) {
         reset_state();
     }
-    session_info_type(session_info_type &&) = default;
+    session_info_type(session_info_type &&) noexcept = default;
 
 public:
     decltype(auto) get_remote_endpoint() const noexcept { return (remote_endpoint); }
@@ -56,8 +56,8 @@ private:
     }
 
 private:
-    network::native_endpoint remote_endpoint;
-    noise_handshake_context  handshake_context;
+    protocol_utils::native_endpoint remote_endpoint;
+    noise_handshake_context         handshake_context;
 
     handshake_status_enum handshake_status{};
     std::uint16_t         handshake_number{};
@@ -110,7 +110,7 @@ void essu::protocol::prepare(session_info_type &session_info, packet_type &pckt)
     decltype(auto) header_cipher_state =
         session_info.handshake_context.get_header_cipher_state_sender();
     decltype(auto) random_state = session_info.handshake_context.get_random_state();
-    bool           session_handshake_complete =
+    const bool     session_handshake_complete =
         (session_info.handshake_status
          == session_info_type::handshake_status_enum::COMPLETE);
 
@@ -131,7 +131,11 @@ void essu::protocol::prepare(session_info_type &session_info, packet_type &pckt)
             default:
                 abort_invalid_state();
         }
-        session_info.handshake_context.init_packet(pckt->get_control_unit().buffer);
+        try {
+            session_info.handshake_context.init_packet(pckt->get_control_unit().buffer);
+        } catch (const noheap::runtime_error &excp) {
+            throw protocol_error("Noise handshake error: {}", excp.what());
+        }
     }
 
     // If retry or available batch number is reached
@@ -142,9 +146,6 @@ void essu::protocol::prepare(session_info_type &session_info, packet_type &pckt)
         pckt->get_control_unit().set_type(unit_type::unit_type_enum::session_retry);
         session_info.was_sent_retry = true;
     }
-
-    // Forces last unit to be dummy
-    pckt->get_last_unit().set_type(unit_type::unit_type_enum::dummy);
 
     pckt.set_endpoint(session_info.remote_endpoint);
 
@@ -189,9 +190,13 @@ void essu::protocol::prepare(session_info_type &session_info, packet_type &pckt)
         // Encrypts buffer data and authenticates based on the header
         if (session_handshake_complete) {
             payload_cipher_state.encrypt_buffer.set(unit.buffer, payload_data_size);
-            payload_cipher_state.encrypt(
-                {reinterpret_cast<noheap::rbyte *>(&unit.header), sizeof(unit.header)});
-
+            try {
+                payload_cipher_state.encrypt(
+                    {reinterpret_cast<noheap::rbyte *>(&unit.header),
+                     sizeof(unit.header)});
+            } catch (const noheap::runtime_error &excp) {
+                throw protocol_error("Failed to encrypt packet: {}", excp.what());
+            }
             // Performs rekey for encryption
             if (unit.header.number % unit_per_rekey_number == 0) {
                 payload_cipher_state.rekey_encrypt();
@@ -220,7 +225,7 @@ bool essu::protocol::try_handle(session_info_type &session_info, packet_type &pc
         session_info.handshake_context.get_payload_cipher_state();
     decltype(auto) header_cipher_state =
         session_info.handshake_context.get_header_cipher_state_receiver();
-    bool session_handshake_complete =
+    const bool session_handshake_complete =
         (session_info.handshake_status
          == session_info_type::handshake_status_enum::COMPLETE);
 
@@ -298,7 +303,7 @@ bool essu::protocol::try_handle(session_info_type &session_info, packet_type &pc
                             {reinterpret_cast<noheap::rbyte *>(&unit.header),
                              sizeof(unit.header)});
                     } catch (const noheap::runtime_error &excp) {
-                        throw protocol_error("Invalid MAC.");
+                        throw protocol_error("Failed to decrypt packet: {}", excp.what());
                     }
                 }
 
@@ -329,8 +334,12 @@ bool essu::protocol::try_handle(session_info_type &session_info, packet_type &pc
         if (session_info.handshake_context.get_action()
                 == noise::noise_action::READ_MESSAGE
             && pckt->get_control_unit().is_control_session())
-            session_info.handshake_context.handle_packet(
-                std::move(pckt->get_control_unit().buffer));
+            try {
+                session_info.handshake_context.handle_packet(
+                    std::move(pckt->get_control_unit().buffer));
+            } catch (const noheap::runtime_error &excp) {
+                throw protocol_error("Noise handshake error: {}", excp.what());
+            }
 
         ++session_info.batch_received_number;
         update_handshake_status(session_info);
@@ -343,12 +352,20 @@ void essu::protocol::start_handshake(session_info_type &session_info) {
         throw protocol_error("Limit of handshakes has been reached.");
 
     session_info.reset_state();
-    session_info.handshake_context.start();
+    try {
+        session_info.handshake_context.start();
+    } catch (const noheap::runtime_error &excp) {
+        throw protocol_error("Noise handshake error: {}", excp.what());
+    }
     update_handshake_status(session_info);
 }
 void essu::protocol::stop_handshake(session_info_type &session_info) {
     session_info.reset_state();
-    session_info.handshake_context.stop();
+    try {
+        session_info.handshake_context.stop();
+    } catch (const noheap::runtime_error &excp) {
+        throw protocol_error("Noise handshake error: {}", excp.what());
+    }
     ++session_info.handshake_number;
     update_handshake_status(session_info);
 }

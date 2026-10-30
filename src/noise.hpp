@@ -9,7 +9,7 @@ namespace noise {
 
 constexpr std::size_t handshake_packet_size   = 2048;
 constexpr std::size_t handshake_payload_size  = 32;
-constexpr std::size_t prologue_extention_size = 16;
+constexpr std::size_t prologue_extention_size = 64;
 constexpr std::size_t pre_shared_key_size     = 32;
 
 template<std::size_t size>
@@ -432,15 +432,15 @@ public:
     };
 
 public:
-    noise_context() = default;
-    noise_context(noise_context &&other);
-    ~noise_context();
+    noise_context() noexcept = default;
+    noise_context(noise_context &&other) noexcept;
+    ~noise_context() noexcept;
 
-    noise_context &operator=(noise_context &&other);
+    noise_context &operator=(noise_context &&other) noexcept;
 
 public:
     void init(noise_role _role);
-    void dump();
+    void dump() noexcept;
     void fallback();
     void start();
     void stop();
@@ -888,12 +888,12 @@ void noise::noise_context<_config>::hash_state<_hash>::hkdf(
 
 // Noise context
 template<noise::noise_context_config _config>
-noise::noise_context<_config>::noise_context(noise_context &&other) : noise_context() {
+noise::noise_context<_config>::noise_context(noise_context &&other) noexcept {
     (void) this->operator=(std::move(other));
 }
 template<noise::noise_context_config _config>
 noise::noise_context<_config> &
-    noise::noise_context<_config>::operator=(noise_context &&other) {
+    noise::noise_context<_config>::operator=(noise_context &&other) noexcept {
     std::swap(handshakestate, other.handshakestate);
     std::swap(cipher_st, other.cipher_st);
     std::swap(handshake_buffer, other.handshake_buffer);
@@ -901,7 +901,7 @@ noise::noise_context<_config> &
     return *this;
 }
 template<noise::noise_context_config _config>
-noise::noise_context<_config>::~noise_context<_config>() {
+noise::noise_context<_config>::~noise_context<_config>() noexcept {
     this->dump();
 }
 template<noise::noise_context_config _config>
@@ -913,7 +913,7 @@ void noise::noise_context<_config>::init(noise_role role) {
         handle_error(ret, "Failed to get new state of handshake.");
 }
 template<noise::noise_context_config _config>
-void noise::noise_context<_config>::dump() {
+void noise::noise_context<_config>::dump() noexcept {
     if (handshakestate)
         noise_handshakestate_free(handshakestate);
 
